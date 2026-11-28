@@ -1,17 +1,7 @@
-
-name: Build Fluxer iOS IPA (AltStore)
+name: Build Fluxer iOS IPA for AltStore
 
 on:
   workflow_dispatch:
-    inputs:
-      source:
-        description: 'Build source'
-        required: true
-        type: choice
-        options:
-          - latest-stable-release
-          - latest-main-branch
-        default: latest-stable-release
 
 permissions:
   contents: read
@@ -23,81 +13,83 @@ concurrency:
 jobs:
   build:
     name: Build unsigned iOS IPA
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - name: Resolve latest stable release tag
         id: release
-        if: inputs.source == 'latest-stable-release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="$(gh release list --repo fluxerapp/flutter_client --limit 100 --json tagName,isDraft,isPrerelease \
-            --jq '[.[] | select(.isDraft == false and .isPrerelease == false)] | .[0].tagName')"
-          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-            echo "No non-prerelease stable release was found." >&2
+          tag="$(gh api repos/fluxerapp/flutter_client/releases/latest --jq '.tag_name')"
+          if [[ -z "$tag" || "$tag" == "null" ]]; then
+            echo "::error::Could not resolve the latest stable Fluxer release."
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Building latest stable release: $TAG"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building official Fluxer release $tag"
 
-      - name: Checkout Fluxer Flutter client
-        uses: actions/checkout@v4
+      - name: Check out official Fluxer release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: fluxerapp/flutter_client
-          ref: ${{ steps.release.outputs.tag || 'main' }}
+          ref: ${{ steps.release.outputs.tag }}
           submodules: recursive
           fetch-depth: 0
 
-      - name: Select Xcode
+      - name: Verify Xcode and iOS SDK
         run: |
           set -euo pipefail
-          XCODE_PATH="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "$XCODE_PATH" ]]; then sudo xcode-select -s "$XCODE_PATH/Contents/Developer"; fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install Flutter
-        uses: subosito/flutter-action@v2
+      - name: Set up Flutter
+        uses: axi92/flutter-action@72633a794ba0b23276fa4fc465a6cacb758a90c5
         with:
           channel: stable
-          cache: true
+          flutter-version: 3.50.0
 
-      - name: Install Rust toolchain and iOS targets
+      - name: Restore pub cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pub-
+
+      - name: Initialize all Git submodules
+        run: git submodule update --init --recursive
+
+      - name: Configure the official iOS store build profile
+        run: dart tool/configure_build.dart --profile=ios-store
+
+      - name: Set up Rust and Flutter native assets
         run: |
           set -euo pipefail
-          rustup toolchain install 1.98.1 --profile minimal
-          rustup target add --toolchain 1.98.1 \
-            aarch64-apple-darwin x86_64-apple-darwin \
-            aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-          rustup default 1.98.1
-          rustc --version
-
-      - name: Enable Flutter native assets and install CocoaPods
-        run: |
-          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            . "$HOME/.cargo/env"
+          fi
+          rustup target add aarch64-apple-ios
+          (cd fluxer && rustup toolchain install && rustup target add aarch64-apple-ios)
           flutter config --enable-native-assets
-          sudo gem install cocoapods
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Generate Dart code
+        run: dart run build_runner build
+
+      - name: Install iOS CocoaPods dependencies
+        run: |
+          set -euo pipefail
           pod --version
-          flutter --version
+          (cd ios && pod install --deployment)
 
-      - name: Configure official iOS build profile
-        run: |
-          set -euo pipefail
-          dart tool/configure_build.dart --profile=dev
-          flutter pub get
-
-      - name: Generate Riverpod code
-        run: dart run build_runner build --delete-conflicting-outputs
-
-      - name: Install iOS pods
-        run: |
-          set -euo pipefail
-          cd ios
-          pod install --repo-update
-
-      - name: Build stable iOS app without Apple signing
+      - name: Build stable iOS app without code signing
         run: |
           set -euo pipefail
           flutter build ios --release --no-codesign \
@@ -105,29 +97,38 @@ jobs:
             --dart-define-from-file=tool/dart_defines/stable.json \
             --dart-define=PUSH_PROVIDER=apns
 
-      - name: Package unsigned IPA
+      - name: Package and verify unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH="build/ios/iphoneos/Runner.app"
-          test -d "$APP_PATH" || { echo "Expected app not found at $APP_PATH"; find build/ios -maxdepth 4 -print; exit 1; }
-          rm -rf ipa_payload Fluxer-AltStore-unsigned.ipa
+          app_path="build/ios/iphoneos/Runner.app"
+          ipa_path="Fluxer-${{ steps.release.outputs.tag }}-AltStore-unsigned.ipa"
+          test -d "$app_path" || {
+            echo "::error::Expected app bundle not found at $app_path"
+            find build/ios -maxdepth 4 -print
+            exit 1
+          }
+          if /usr/bin/codesign -dv "$app_path" >/dev/null 2>&1; then
+            echo "::error::The app bundle is signed; expected an unsigned build."
+            exit 1
+          fi
           mkdir -p ipa_payload/Payload
-          cp -R "$APP_PATH" ipa_payload/Payload/Runner.app
-          (cd ipa_payload && /usr/bin/zip -qry ../Fluxer-AltStore-unsigned.ipa Payload)
-          /usr/bin/unzip -l Fluxer-AltStore-unsigned.ipa | head -40
-          shasum -a 256 Fluxer-AltStore-unsigned.ipa
+          /usr/bin/ditto "$app_path" ipa_payload/Payload/Runner.app
+          (cd ipa_payload && /usr/bin/zip -qry "../$ipa_path" Payload)
+          /usr/bin/unzip -tq "$ipa_path"
+          /usr/bin/unzip -Z1 "$ipa_path" | grep -Fxq 'Payload/Runner.app/Info.plist'
+          shasum -a 256 "$ipa_path"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: Fluxer-iOS-AltStore-unsigned
-          path: Fluxer-AltStore-unsigned.ipa
+          name: Fluxer-${{ steps.release.outputs.tag }}-AltStore-unsigned
+          path: Fluxer-${{ steps.release.outputs.tag }}-AltStore-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
 
       - name: Upload build diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: Fluxer-iOS-build-diagnostics
           path: |
