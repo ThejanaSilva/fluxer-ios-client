@@ -154,11 +154,15 @@ jobs:
 
           if gh release view "$release_tag" --repo "$repo" >/dev/null 2>&1; then
             gh release upload "$release_tag" "$ipa_path" --repo "$repo" --clobber
+            release_id="$(gh api "repos/${repo}/releases/tags/${release_tag}" --jq '.id')"
+            gh api --method PATCH "repos/${repo}/releases/${release_id}" \
+              -F prerelease=false \
+              -F make_latest=true
           else
             gh release create "$release_tag" "$ipa_path" \
               --repo "$repo" \
               --verify-tag \
-              --prerelease \
+              --latest \
               --title "$title" \
               --notes "$notes"
           fi

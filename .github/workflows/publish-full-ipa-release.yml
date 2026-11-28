@@ -1,0 +1,51 @@
+name: Publish unsigned IPA as a full release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing AltStore IPA release tag
+        required: true
+        type: string
+        default: altstore-v2026.11.300
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Promote IPA release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - name: Publish as a full release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^altstore-v[0-9]{4}\.[0-9]{1,2}\.[0-9]{3}$ ]]; then
+            echo "::error::Unexpected release tag format: $RELEASE_TAG"
+            exit 1
+          fi
+
+          source_tag="${RELEASE_TAG#altstore-}"
+          ipa_path="downloads/Fluxer-${source_tag}-AltStore-unsigned.ipa"
+          test -f "$ipa_path" || {
+            echo "::error::IPA not found at $ipa_path"
+            exit 1
+          }
+
+          repo="$GITHUB_REPOSITORY"
+          if ! gh release view "$RELEASE_TAG" --repo "$repo" >/dev/null 2>&1; then
+            echo "::error::Release $RELEASE_TAG does not exist."
+            exit 1
+          fi
+
+          gh release upload "$RELEASE_TAG" "$ipa_path" --repo "$repo" --clobber
+          release_id="$(gh api "repos/${repo}/releases/tags/${RELEASE_TAG}" --jq '.id')"
+          gh api --method PATCH "repos/${repo}/releases/${release_id}" \
+            -F prerelease=false \
+            -F make_latest=true
